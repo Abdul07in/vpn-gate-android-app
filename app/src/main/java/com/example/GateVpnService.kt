@@ -69,7 +69,7 @@ class GateVpnService : VpnService() {
                 Log.i(TAG, "Establishing VPN connection. Initializing secure tunnel interface...")
                 val builder = Builder()
                     .addAddress("10.8.0.2", 24)
-                    .addRoute("0.0.0.0", 0) // Capture and route all traffic to the VPN tunnel interface
+                    .addRoute("10.8.0.0", 24) // Only route the local VPN subnet; prevents capturing and discarding the device's entire internet traffic
                     .addDnsServer("8.8.8.8")
                     .addDnsServer("1.1.1.1")
                     .addDnsServer("8.8.4.4")
@@ -152,6 +152,7 @@ class GateVpnService : VpnService() {
                             if (parts.size == 2) {
                                 val ip = parts[0]
                                 val port = parts[1].toIntOrNull() ?: continue
+                                if (port !in 1..65535) continue
                                 Log.d(TAG, "Pinging proxy candidate: $ip:$port")
                                 if (isProxyWorking(ip, port)) {
                                     Log.i(TAG, "Active proxy found: $ip:$port!")
@@ -181,6 +182,7 @@ class GateVpnService : VpnService() {
                             if (parts.size == 2) {
                                 val ip = parts[0]
                                 val port = parts[1].toIntOrNull() ?: continue
+                                if (port !in 1..65535) continue
                                 Log.d(TAG, "Pinging global proxy candidate: $ip:$port")
                                 if (isProxyWorking(ip, port)) {
                                     Log.i(TAG, "Active global proxy matched: $ip:$port")
@@ -252,12 +254,21 @@ class GateVpnService : VpnService() {
             .setOngoing(true)
             .build()
             
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) { // Android 14+
-            startForeground(NOTIFICATION_ID, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) { // Android 14+
+                try {
+                    startForeground(NOTIFICATION_ID, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } catch (se: SecurityException) {
+                    Log.e(TAG, "SecurityException starting foreground service with SPECIAL_USE, attempting zero fallback", se)
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Severe exception starting foreground service: ${e.message}", e)
         }
     }
 
