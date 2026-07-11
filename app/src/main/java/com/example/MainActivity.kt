@@ -38,19 +38,51 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: VpnViewModel by viewModels()
 
+    override fun getPackageName(): String {
+        val uid = android.os.Process.myUid()
+        val packages = packageManager.getPackagesForUid(uid)
+        return if (!packages.isNullOrEmpty()) {
+            packages[0]
+        } else {
+            super.getPackageName()
+        }
+    }
+
+    private val vpnStatusReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
+            val statusStr = intent.getStringExtra("EXTRA_STATUS") ?: return
+            val errorMsg = intent.getStringExtra("EXTRA_ERROR")
+            android.util.Log.d("MainActivity", "VPN Status received: $statusStr, error: $errorMsg")
+            val status = when (statusStr) {
+                "CONNECTING" -> ConnectionStatus.CONNECTING
+                "CONNECTED" -> ConnectionStatus.CONNECTED
+                "DISCONNECTED" -> ConnectionStatus.DISCONNECTED
+                "FAILED" -> ConnectionStatus.FAILED
+                else -> ConnectionStatus.DISCONNECTED
+            }
+            viewModel.setConnectionStatus(status, errorMsg)
+        }
+    }
+
     private val vpnServiceLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             startVpnService()
         } else {
-            viewModel.setConnectionState(false)
+            viewModel.setConnectionStatus(ConnectionStatus.FAILED, "Permission declined by user")
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        androidx.core.content.ContextCompat.registerReceiver(
+            this,
+            vpnStatusReceiver,
+            android.content.IntentFilter("com.example.action.VPN_STATUS"),
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         setContent {
             MyApplicationTheme(dynamicColor = false) {
                 var showSplash by remember { mutableStateOf(true) }
@@ -118,7 +150,7 @@ class MainActivity : ComponentActivity() {
             putExtra("SERVER_IP", ipConfig)
         }
         startService(serviceIntent)
-        viewModel.setConnectionState(true)
+        viewModel.setConnectionStatus(ConnectionStatus.CONNECTING)
     }
 
     private fun disconnectVpn() {
@@ -126,7 +158,16 @@ class MainActivity : ComponentActivity() {
             action = GateVpnService.ACTION_DISCONNECT
         }
         startService(serviceIntent)
-        viewModel.setConnectionState(false)
+        viewModel.setConnectionStatus(ConnectionStatus.DISCONNECTED)
+    }
+
+    override fun onDestroy() {
+        try {
+            unregisterReceiver(vpnStatusReceiver)
+        } catch (e: Exception) {
+            // Ignore
+        }
+        super.onDestroy()
     }
 }
 
@@ -146,6 +187,8 @@ fun VpnAppScreen(
 ) {
     val state by viewModel.state.collectAsState()
     val isConnected by viewModel.isConnected.collectAsState()
+    val connectionStatus by viewModel.connectionStatus.collectAsState()
+    val connectionErrorMessage by viewModel.connectionErrorMessage.collectAsState()
     val selectedServer by viewModel.selectedServer.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val selectedFilter by viewModel.selectedFilter.collectAsState()
@@ -160,9 +203,56 @@ fun VpnAppScreen(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isWideScreen = maxWidth > 720.dp
         
+        var selectedTab by remember { mutableStateOf(0) }
+
         Scaffold(
             topBar = {
                 VpnTopAppBar(viewModel = viewModel)
+            },
+            bottomBar = {
+                if (!isWideScreen) {
+                    NavigationBar(
+                        containerColor = PolishBackground,
+                        tonalElevation = 0.dp
+                    ) {
+                        NavigationBarItem(
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Default.Shield,
+                                    contentDescription = "Connection Tab Icon"
+                                )
+                            },
+                            label = { Text("Connection", fontWeight = FontWeight.Bold) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = PolishPrimary,
+                                unselectedIconColor = PolishTextTertiary,
+                                selectedTextColor = PolishPrimary,
+                                unselectedTextColor = PolishTextTertiary,
+                                indicatorColor = PolishPrimaryContainer
+                            )
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 1,
+                            onClick = { selectedTab = 1 },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Default.Public,
+                                    contentDescription = "Servers Tab Icon"
+                                )
+                            },
+                            label = { Text("Servers", fontWeight = FontWeight.Bold) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = PolishPrimary,
+                                unselectedIconColor = PolishTextTertiary,
+                                selectedTextColor = PolishPrimary,
+                                unselectedTextColor = PolishTextTertiary,
+                                indicatorColor = PolishPrimaryContainer
+                            )
+                        )
+                    }
+                }
             },
             containerColor = PolishBackground
         ) { paddingValues ->
@@ -185,18 +275,21 @@ fun VpnAppScreen(
                     ) {
                         DashboardPanel(
                             isConnected = isConnected,
+                            connectionStatus = connectionStatus,
+                            connectionErrorMessage = connectionErrorMessage,
                             selectedServer = selectedServer,
                             connectionTime = connectionTime,
                             downloadSpeed = downloadSpeed,
                             uploadSpeed = uploadSpeed,
                             totalDataSecured = totalDataSecured,
                             onToggleConnect = {
-                                if (isConnected) onDisconnectClick() else onConnectClick()
+                                if (isConnected || connectionStatus == ConnectionStatus.CONNECTING) onDisconnectClick() else onConnectClick()
                             },
                             onSmartSecure = {
                                 viewModel.selectSmartServer()
                                 onConnectClick()
-                            }
+                            },
+                            onChoosePort = {}
                         )
                     }
 
@@ -221,122 +314,72 @@ fun VpnAppScreen(
                     }
                 }
             } else {
-                // Compact Screen Layout: Highly intuitive single-column view
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(paddingValues)
-                        .padding(horizontal = 16.dp),
-                    contentPadding = PaddingValues(bottom = 32.dp),
-                    verticalArrangement = Arrangement.spacedBy(20.dp)
-                ) {
-                    // Item 1: Status Dashboard
-                    item {
-                        DashboardPanel(
-                            isConnected = isConnected,
-                            selectedServer = selectedServer,
-                            connectionTime = connectionTime,
-                            downloadSpeed = downloadSpeed,
-                            uploadSpeed = uploadSpeed,
-                            totalDataSecured = totalDataSecured,
-                            onToggleConnect = {
-                                if (isConnected) onDisconnectClick() else onConnectClick()
-                            },
-                            onSmartSecure = {
-                                viewModel.selectSmartServer()
-                                onConnectClick()
-                            }
-                        )
-                    }
-
-                    // Item 2: Servers list header + search & filtering controls
-                    item {
-                        ServerListHeaderAndFilter(
-                            searchQuery = searchQuery,
-                            selectedFilter = selectedFilter,
-                            onSearchChange = { viewModel.setSearchQuery(it) },
-                            onFilterSelect = { viewModel.setSelectedFilter(it) }
-                        )
-                    }
-
-                    // Item 3: Server List Body (Success/Empty/Loading/Error States)
-                    when (state) {
-                        is VpnState.Loading -> {
-                            item {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(180.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    CircularProgressIndicator(color = PolishPrimary)
-                                }
+                // Compact Screen Layout: Highly intuitive single-column view with tab switching
+                Crossfade(
+                    targetState = selectedTab,
+                    animationSpec = tween(durationMillis = 300),
+                    label = "tab_crossfade"
+                ) { currentTab ->
+                    when (currentTab) {
+                        0 -> {
+                            // Tab 0: Connection Panel Screen
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(paddingValues)
+                                    .padding(horizontal = 16.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Spacer(modifier = Modifier.height(16.dp))
+                                DashboardPanel(
+                                    isConnected = isConnected,
+                                    connectionStatus = connectionStatus,
+                                    connectionErrorMessage = connectionErrorMessage,
+                                    selectedServer = selectedServer,
+                                    connectionTime = connectionTime,
+                                    downloadSpeed = downloadSpeed,
+                                    uploadSpeed = uploadSpeed,
+                                    totalDataSecured = totalDataSecured,
+                                    onToggleConnect = {
+                                        if (isConnected || connectionStatus == ConnectionStatus.CONNECTING) onDisconnectClick() else onConnectClick()
+                                    },
+                                    onSmartSecure = {
+                                        viewModel.selectSmartServer()
+                                        onConnectClick()
+                                    },
+                                    onChoosePort = {
+                                        selectedTab = 1
+                                    }
+                                )
+                                Spacer(modifier = Modifier.height(32.dp))
                             }
                         }
-                        is VpnState.Error -> {
-                            item {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(24.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Icon(
-                                            imageVector = Icons.Default.Info,
-                                            contentDescription = "Error icon",
-                                            tint = PolishDanger,
-                                            modifier = Modifier.size(48.dp)
-                                        )
-                                        Spacer(modifier = Modifier.height(10.dp))
-                                        Text(
-                                            text = "Error loading servers: ${(state as VpnState.Error).message}",
-                                            color = PolishDanger,
-                                            fontWeight = FontWeight.Medium,
-                                            fontSize = 14.sp
-                                        )
+                        1 -> {
+                            // Tab 1: Searchable & Filterable Server Locations Screen
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(paddingValues)
+                                    .padding(horizontal = 16.dp)
+                            ) {
+                                Spacer(modifier = Modifier.height(16.dp))
+                                ServerListSuite(
+                                    state = state,
+                                    filteredServers = filteredServers,
+                                    selectedServer = selectedServer,
+                                    isConnected = isConnected,
+                                    searchQuery = searchQuery,
+                                    selectedFilter = selectedFilter,
+                                    onSearchChange = { viewModel.setSearchQuery(it) },
+                                    onFilterSelect = { viewModel.setSelectedFilter(it) },
+                                    onServerSelect = { server ->
+                                        viewModel.selectServer(server)
+                                        // Auto navigate back to connection tab
+                                        selectedTab = 0
                                     }
-                                }
-                            }
-                        }
-                        is VpnState.Success -> {
-                            if (filteredServers.isEmpty()) {
-                                item {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(32.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Icon(
-                                                imageVector = Icons.Default.Search,
-                                                contentDescription = "No locations",
-                                                tint = PolishTextTertiary,
-                                                modifier = Modifier.size(48.dp)
-                                            )
-                                            Spacer(modifier = Modifier.height(10.dp))
-                                            Text(
-                                                text = "No locations found matching \"$searchQuery\"",
-                                                color = PolishTextSecondary,
-                                                fontSize = 14.sp
-                                            )
-                                        }
-                                    }
-                                }
-                            } else {
-                                items(filteredServers, key = { it.ip }) { server ->
-                                    ServerCard(
-                                        server = server,
-                                        isSelected = selectedServer?.ip == server.ip,
-                                        onClick = {
-                                            if (!isConnected) {
-                                                viewModel.selectServer(server)
-                                            }
-                                        }
-                                    )
-                                    Spacer(modifier = Modifier.height(10.dp))
-                                }
+                                )
                             }
                         }
                     }
@@ -349,284 +392,330 @@ fun VpnAppScreen(
 @Composable
 fun DashboardPanel(
     isConnected: Boolean,
+    connectionStatus: ConnectionStatus,
+    connectionErrorMessage: String?,
     selectedServer: VpnServer?,
     connectionTime: String,
     downloadSpeed: Double,
     uploadSpeed: Double,
     totalDataSecured: Double,
     onToggleConnect: () -> Unit,
-    onSmartSecure: () -> Unit
+    onSmartSecure: () -> Unit,
+    onChoosePort: () -> Unit = {}
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(28.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            // Animated Header Connection State Badge
-            val statusBgColor by animateColorAsState(
-                targetValue = if (isConnected) PolishSuccess.copy(alpha = 0.1f) else PolishPrimary.copy(alpha = 0.08f),
-                label = "statusBg"
-            )
-            val statusTextColor by animateColorAsState(
-                targetValue = if (isConnected) PolishSuccess else PolishPrimary,
-                label = "statusText"
-            )
+        // Animated Header Connection State Badge
+        val statusBgColor by animateColorAsState(
+            targetValue = when (connectionStatus) {
+                ConnectionStatus.CONNECTED -> PolishSuccess.copy(alpha = 0.08f)
+                ConnectionStatus.CONNECTING -> PolishPrimary.copy(alpha = 0.08f)
+                ConnectionStatus.FAILED -> MaterialTheme.colorScheme.error.copy(alpha = 0.08f)
+                else -> PolishPrimary.copy(alpha = 0.05f)
+            },
+            label = "statusBg"
+        )
+        val statusTextColor by animateColorAsState(
+            targetValue = when (connectionStatus) {
+                ConnectionStatus.CONNECTED -> PolishSuccess
+                ConnectionStatus.CONNECTING -> PolishPrimary
+                ConnectionStatus.FAILED -> MaterialTheme.colorScheme.error
+                else -> PolishTextSecondary
+            },
+            label = "statusText"
+        )
 
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(100.dp))
+                .background(statusBgColor)
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (connectionStatus == ConnectionStatus.CONNECTING) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(10.dp),
+                    color = PolishPrimary,
+                    strokeWidth = 1.5.dp
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .background(
+                            when (connectionStatus) {
+                                ConnectionStatus.CONNECTED -> PolishSuccess
+                                ConnectionStatus.FAILED -> MaterialTheme.colorScheme.error
+                                else -> PolishTextTertiary
+                            },
+                            CircleShape
+                        )
+                )
+            }
+            Text(
+                text = when (connectionStatus) {
+                    ConnectionStatus.CONNECTED -> "CONNECTED"
+                    ConnectionStatus.CONNECTING -> "CONNECTING..."
+                    ConnectionStatus.FAILED -> "FAILED"
+                    else -> "DISCONNECTED"
+                },
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = statusTextColor,
+                letterSpacing = 1.sp
+            )
+        }
+
+        Spacer(modifier = Modifier.height(30.dp))
+
+        // Display beautiful failure banner if connection failed
+        AnimatedVisibility(visible = connectionStatus == ConnectionStatus.FAILED && !connectionErrorMessage.isNullOrEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.15f))
+                    .border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.15f), RoundedCornerShape(12.dp))
+                    .padding(14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = "No working proxies were found for this region at this time. Please try another country or server.",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Infinite Pulsing Wave Connected Button
+        GlowPowerButton(
+            connectionStatus = connectionStatus,
+            isPortSelected = selectedServer != null,
+            onClick = {
+                if (selectedServer != null) {
+                    onToggleConnect()
+                } else {
+                    onChoosePort()
+                }
+            }
+        )
+
+        Spacer(modifier = Modifier.height(36.dp))
+
+        // Active Country Tag & Quick Smart Connection Action
+        if (selectedServer != null) {
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(100.dp))
-                    .background(statusBgColor)
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                    .background(Color.White)
+                    .border(1.dp, PolishBorder, RoundedCornerShape(100.dp))
+                    .clickable(enabled = connectionStatus != ConnectionStatus.CONNECTING, onClick = onChoosePort)
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.Center
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .background(statusTextColor, CircleShape)
-                )
-                Text(
-                    text = if (isConnected) "SECURED CONNECTION" else "UNPROTECTED ONLINE",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = statusTextColor,
-                    letterSpacing = 0.8.sp
-                )
-            }
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // Infinite Pulsing Wave Connected Button
-            GlowPowerButton(
-                isConnected = isConnected,
-                isEnabled = selectedServer != null,
-                onClick = onToggleConnect
-            )
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // Active Country Tag & Quick Smart Connection Action
-            if (selectedServer != null) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(PolishSurfaceVariant)
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                val emoji = countryCodeToEmoji(selectedServer.countryShort)
+                if (emoji.isNotEmpty()) {
                     Text(
-                        text = countryCodeToEmoji(selectedServer.countryShort),
+                        text = emoji,
                         fontSize = 18.sp,
                         modifier = Modifier.padding(end = 8.dp)
                     )
-                    Text(
-                        text = selectedServer.countryLong,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = PolishTextPrimary
-                    )
-                    Text(
-                        text = " • Ping: ${selectedServer.ping}ms",
-                        fontSize = 12.sp,
-                        color = PolishTextTertiary
-                    )
                 }
-            } else {
-                Button(
-                    onClick = onSmartSecure,
-                    colors = ButtonDefaults.buttonColors(containerColor = PolishPrimary),
-                    shape = RoundedCornerShape(20.dp),
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Bolt,
-                        contentDescription = "Smart Connect icon",
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "⚡ SMART CONNECTION",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.5.sp
-                    )
-                }
+                Text(
+                    text = selectedServer.countryLong,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = PolishTextPrimary
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Icon(
+                    imageVector = Icons.Default.ArrowDropDown,
+                    contentDescription = "Dropdown icon",
+                    tint = PolishTextSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
             }
+        } else {
+            Button(
+                onClick = onSmartSecure,
+                colors = ButtonDefaults.buttonColors(containerColor = PolishPrimary),
+                shape = RoundedCornerShape(100.dp),
+                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Bolt,
+                    contentDescription = "Smart Connect icon",
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "QUICK CONNECT",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp
+                )
+            }
+        }
 
-            // Real-Time Encrypted Speed Stats Display Panel (Smooth Entrance Overlay)
-            AnimatedVisibility(visible = isConnected || totalDataSecured > 0.0) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Spacer(modifier = Modifier.height(24.dp))
-                    HorizontalDivider(color = PolishBorder.copy(alpha = 0.4f))
-                    Spacer(modifier = Modifier.height(20.dp))
+        // Real-Time Encrypted Speed Stats Display Panel (Minimalist and Spacious)
+        AnimatedVisibility(visible = isConnected || totalDataSecured > 0.0) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Spacer(modifier = Modifier.height(40.dp))
+                HorizontalDivider(color = PolishBorder.copy(alpha = 0.5f))
+                Spacer(modifier = Modifier.height(24.dp))
 
-                    // Duration Card Metrics
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Duration Stat
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(PolishSurfaceVariant),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "Timer icon",
-                                    tint = PolishPrimary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column {
-                                Text(
-                                    text = "SECURE DURATION",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = PolishTextTertiary,
-                                    letterSpacing = 0.5.sp
-                                )
-                                Text(
-                                    text = connectionTime,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = PolishTextPrimary
-                                )
-                            }
-                        }
-
-                        // Encrypted Tunnel Volume Stat
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(PolishPrimaryContainer.copy(alpha = 0.6f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Shield,
-                                    contentDescription = "Shield Guard Data",
-                                    tint = PolishPrimary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text(
-                                    text = "SECURED DATA",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = PolishTextTertiary,
-                                    letterSpacing = 0.5.sp
-                                )
-                                Text(
-                                    text = String.format("%.2f MB", totalDataSecured),
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = PolishPrimary
-                                )
-                            }
-                        }
+                        Icon(
+                            imageVector = Icons.Default.Schedule,
+                            contentDescription = "Duration",
+                            tint = PolishPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "DURATION",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PolishTextTertiary,
+                            letterSpacing = 0.5.sp
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = connectionTime,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = PolishTextPrimary
+                        )
                     }
 
-                    Spacer(modifier = Modifier.height(16.dp))
+                    // Divider
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(32.dp)
+                            .background(PolishBorder.copy(alpha = 0.5f))
+                    )
 
-                    // Download vs. Upload Fluctuating Speed Widgets
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    // Data Secured Stat
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.weight(1f)
                     ) {
-                        // Download Card Group
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(PolishSurfaceVariant)
-                                .padding(12.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(28.dp)
-                                        .background(Color.White, CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.ArrowDownward,
-                                        contentDescription = "Download signal",
-                                        tint = PolishSuccess,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column {
-                                    Text(
-                                        text = "DOWNLOAD",
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = PolishTextTertiary
-                                    )
-                                    Text(
-                                        text = String.format("%.1f Mbps", downloadSpeed),
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = PolishTextPrimary
-                                    )
-                                }
-                            }
-                        }
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = "Secured Data",
+                            tint = PolishPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "DATA SECURED",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PolishTextTertiary,
+                            letterSpacing = 0.5.sp
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = String.format("%.2f MB", totalDataSecured),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = PolishTextPrimary
+                        )
+                    }
+                }
 
-                        // Upload Card Group
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(PolishSurfaceVariant)
-                                .padding(12.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(28.dp)
-                                        .background(Color.White, CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.ArrowUpward,
-                                        contentDescription = "Upload signal",
-                                        tint = PolishPrimary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column {
-                                    Text(
-                                        text = "UPLOAD",
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = PolishTextTertiary
-                                    )
-                                    Text(
-                                        text = String.format("%.1f Mbps", uploadSpeed),
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = PolishTextPrimary
-                                    )
-                                }
-                            }
-                        }
+                Spacer(modifier = Modifier.height(24.dp))
+                HorizontalDivider(color = PolishBorder.copy(alpha = 0.5f))
+                Spacer(modifier = Modifier.height(24.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Download Stat
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ArrowDownward,
+                            contentDescription = "Download Speed",
+                            tint = PolishSuccess,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "DOWNLOAD",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PolishTextTertiary,
+                            letterSpacing = 0.5.sp
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = String.format("%.1f Mbps", downloadSpeed),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = PolishTextPrimary
+                        )
+                    }
+
+                    // Divider
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(32.dp)
+                            .background(PolishBorder.copy(alpha = 0.5f))
+                    )
+
+                    // Upload Stat
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ArrowUpward,
+                            contentDescription = "Upload Speed",
+                            tint = PolishPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "UPLOAD",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PolishTextTertiary,
+                            letterSpacing = 0.5.sp
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = String.format("%.1f Mbps", uploadSpeed),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = PolishTextPrimary
+                        )
                     }
                 }
             }
@@ -636,12 +725,17 @@ fun DashboardPanel(
 
 @Composable
 fun GlowPowerButton(
-    isConnected: Boolean,
-    isEnabled: Boolean,
+    connectionStatus: ConnectionStatus,
+    isPortSelected: Boolean,
     onClick: () -> Unit
 ) {
     val buttonColor by animateColorAsState(
-        targetValue = if (isConnected) PolishSuccess else PolishPrimary,
+        targetValue = when (connectionStatus) {
+            ConnectionStatus.CONNECTED -> PolishSuccess
+            ConnectionStatus.CONNECTING -> PolishPrimary
+            ConnectionStatus.FAILED -> MaterialTheme.colorScheme.error
+            else -> if (isPortSelected) PolishPrimary else PolishTextTertiary
+        },
         animationSpec = tween(500),
         label = "btnColor"
     )
@@ -672,7 +766,7 @@ fun GlowPowerButton(
         modifier = Modifier.size(210.dp)
     ) {
         // Glowing Halo Pulse Waves
-        if (isConnected) {
+        if (connectionStatus == ConnectionStatus.CONNECTED || connectionStatus == ConnectionStatus.CONNECTING) {
             Box(
                 modifier = Modifier
                     .size((150 * pulseScale).dp)
@@ -687,7 +781,7 @@ fun GlowPowerButton(
                 .background(Color.White, CircleShape)
                 .border(6.dp, PolishSurfaceVariant, CircleShape)
                 .clip(CircleShape)
-                .clickable(enabled = isEnabled, onClick = onClick)
+                .clickable(enabled = connectionStatus != ConnectionStatus.CONNECTING, onClick = onClick)
                 .testTag("connect_button"),
             contentAlignment = Alignment.Center
         ) {
@@ -695,7 +789,7 @@ fun GlowPowerButton(
             Box(
                 modifier = Modifier
                     .size(130.dp)
-                    .background(if (isEnabled) buttonColor else buttonColor.copy(alpha = 0.4f), CircleShape),
+                    .background(buttonColor, CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -703,14 +797,24 @@ fun GlowPowerButton(
                     verticalArrangement = Arrangement.Center
                 ) {
                     Icon(
-                        imageVector = if (isConnected) Icons.Default.LockOpen else Icons.Default.Lock,
+                        imageVector = when (connectionStatus) {
+                            ConnectionStatus.CONNECTED -> Icons.Default.LockOpen
+                            ConnectionStatus.CONNECTING -> Icons.Default.Sync
+                            ConnectionStatus.FAILED -> Icons.Default.ErrorOutline
+                            else -> if (isPortSelected) Icons.Default.Lock else Icons.Default.Shield
+                        },
                         contentDescription = "Shield Indicator",
                         tint = Color.White,
                         modifier = Modifier.size(36.dp)
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = if (isConnected) "CONNECTED" else if (isEnabled) "CONNECT" else "CHOOSE PORT",
+                        text = when (connectionStatus) {
+                            ConnectionStatus.CONNECTED -> "CONNECTED"
+                            ConnectionStatus.CONNECTING -> "CONNECTING"
+                            ConnectionStatus.FAILED -> "FAILED"
+                            else -> if (isPortSelected) "CONNECT" else "CHOOSE PORT"
+                        },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White.copy(alpha = 0.9f),
@@ -718,6 +822,14 @@ fun GlowPowerButton(
                     )
                 }
             }
+        }
+
+        if (connectionStatus == ConnectionStatus.CONNECTING) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(175.dp),
+                color = PolishPrimary,
+                strokeWidth = 6.dp
+            )
         }
     }
 }
@@ -939,7 +1051,7 @@ fun ServerCard(
     onClick: () -> Unit
 ) {
     val borderColor by animateColorAsState(
-        targetValue = if (isSelected) PolishPrimary else PolishBorder,
+        targetValue = if (isSelected) PolishPrimary else PolishBorder.copy(alpha = 0.5f),
         label = "cardBorder"
     )
     val cardBg by animateColorAsState(
@@ -952,13 +1064,13 @@ fun ServerCard(
             .fillMaxWidth()
             .clickable { onClick() }
             .border(
-                width = if (isSelected) 2.dp else 1.dp,
+                width = 1.dp,
                 color = borderColor,
-                shape = RoundedCornerShape(20.dp)
+                shape = RoundedCornerShape(16.dp)
             ),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = cardBg),
-        elevation = CardDefaults.cardElevation(defaultElevation = if (isSelected) 3.dp else 0.dp)
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
     ) {
         Row(
             modifier = Modifier
@@ -969,8 +1081,8 @@ fun ServerCard(
             // Country flag block with custom glass layer
             Box(
                 modifier = Modifier
-                    .size(48.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(12.dp))
                     .background(PolishSurfaceVariant),
                 contentAlignment = Alignment.Center
             ) {
@@ -978,14 +1090,14 @@ fun ServerCard(
                 if (emoji.isNotEmpty()) {
                     Text(
                         text = emoji,
-                        fontSize = 24.sp
+                        fontSize = 22.sp
                     )
                 } else {
                     Icon(
                         imageVector = Icons.Default.Public,
                         contentDescription = "Public Location icon",
                         tint = PolishTextTertiary,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier.size(22.dp)
                     )
                 }
             }
@@ -1096,52 +1208,28 @@ fun formatSpeed(bitsPerSecond: Long): String {
 fun VpnTopAppBar(viewModel: VpnViewModel) {
     CenterAlignedTopAppBar(
         title = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(PolishPrimary),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Shield,
-                        contentDescription = "Security Shield icon",
-                        tint = Color.White,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-                Text(
-                    text = "Gate VPN",
-                    fontWeight = FontWeight.ExtraBold,
-                    fontSize = 20.sp,
-                    letterSpacing = (-0.5).sp,
-                    color = PolishTextPrimary
-                )
-            }
+            Text(
+                text = "GATE VPN",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 15.sp,
+                letterSpacing = 2.sp,
+                color = PolishTextPrimary
+            )
         },
         colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
             containerColor = Color.Transparent,
             titleContentColor = PolishTextPrimary
         ),
         actions = {
-            Box(
-                modifier = Modifier
-                    .padding(end = 12.dp)
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(PolishSurfaceVariant)
-                    .clickable { viewModel.loadServers() },
-                contentAlignment = Alignment.Center
+            IconButton(
+                onClick = { viewModel.loadServers() },
+                modifier = Modifier.padding(end = 8.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.Refresh,
                     contentDescription = "Refresh Server List icon",
                     tint = PolishPrimary,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(20.dp)
                 )
             }
         }

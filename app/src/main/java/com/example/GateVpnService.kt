@@ -30,6 +30,16 @@ class GateVpnService : VpnService() {
     private val job = Job()
     private val scope = CoroutineScope(Dispatchers.IO + job)
 
+    override fun getPackageName(): String {
+        val uid = android.os.Process.myUid()
+        val packages = packageManager.getPackagesForUid(uid)
+        return if (!packages.isNullOrEmpty()) {
+            packages[0]
+        } else {
+            super.getPackageName()
+        }
+    }
+
     companion object {
         const val ACTION_CONNECT = "com.example.action.CONNECT"
         const val ACTION_DISCONNECT = "com.example.action.DISCONNECT"
@@ -55,8 +65,20 @@ class GateVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
+    private fun sendStatusBroadcast(status: String, errorMsg: String? = null) {
+        val intent = Intent("com.example.action.VPN_STATUS").apply {
+            putExtra("EXTRA_STATUS", status)
+            if (errorMsg != null) {
+                putExtra("EXTRA_ERROR", errorMsg)
+            }
+            setPackage(packageName)
+        }
+        sendBroadcast(intent)
+    }
+
     private fun connectVpn(serverName: String, countryCode: String, serverIp: String) {
         showNotification(serverName)
+        sendStatusBroadcast("CONNECTING")
         
         scope.launch {
             try {
@@ -86,7 +108,7 @@ class GateVpnService : VpnService() {
                         builder.setHttpProxy(ProxyInfo.buildDirectProxy(activeProxy.first, activeProxy.second))
                         Log.i(TAG, "System HTTP Proxy tunnels established successfully!")
                     } else {
-                        Log.w(TAG, "No working country proxy found. Defaulting to system-fallback direct gateway.")
+                        throw java.lang.IllegalStateException("No working secure proxies found for $countryCode")
                     }
                 }
 
@@ -94,13 +116,15 @@ class GateVpnService : VpnService() {
                 vpnInterface = pfd
                 if (pfd != null) {
                     Log.i(TAG, "VPN established successfully! Tun interface is up with FD: ${pfd.fileDescriptor}")
+                    sendStatusBroadcast("CONNECTED")
                     startTunReader(pfd)
                 } else {
-                    Log.e(TAG, "Failed to establish VPN interface - builder returned null")
+                    throw java.lang.IllegalStateException("Failed to establish VPN interface - builder returned null")
                 }
 
             } catch (e: Exception) {
                 Log.e(TAG, "Exception during VPN establishment: ${e.message}", e)
+                sendStatusBroadcast("FAILED", e.message ?: "Failed to establish secure tunnel")
                 disconnectVpn()
             }
         }
@@ -167,36 +191,7 @@ class GateVpnService : VpnService() {
             Log.e(TAG, "Failed fetching country proxy list: ${e.message}")
         }
         
-        // General all-proxy fallback
-        Log.w(TAG, "Targeted proxies failed. Querying general high-availability global proxies...")
-        val fallbackUrl = "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=3500&country=all&ssl=all&anonymity=all"
-        try {
-            val request = Request.Builder().url(fallbackUrl).build()
-            client.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val body = response.body?.string()
-                    if (!body.isNullOrBlank()) {
-                        val lines = body.lines().map { it.trim() }.filter { it.contains(":") }
-                        for (line in lines.take(15)) {
-                            val parts = line.split(":")
-                            if (parts.size == 2) {
-                                val ip = parts[0]
-                                val port = parts[1].toIntOrNull() ?: continue
-                                if (port !in 1..65535) continue
-                                Log.d(TAG, "Pinging global proxy candidate: $ip:$port")
-                                if (isProxyWorking(ip, port)) {
-                                    Log.i(TAG, "Active global proxy matched: $ip:$port")
-                                    return Pair(ip, port)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Global proxy lookup failed: ${e.message}")
-        }
-        
+        Log.w(TAG, "No working country proxy found for $countryCode. Skipping proxy routing fallback to avoid incorrect location.")
         return null
     }
 
@@ -233,6 +228,7 @@ class GateVpnService : VpnService() {
             Log.e(TAG, "Error closing VPN interface: ${e.message}")
         }
         vpnInterface = null
+        sendStatusBroadcast("DISCONNECTED")
         stopForeground(true)
         stopSelf()
     }
